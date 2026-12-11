@@ -1,8 +1,14 @@
 # straightest
 
-One-liner smart testing framework for python.
+Two-liner smart testing framework for python.
+    1. Write simple assert to make your tests: No class, no need for one function par test.
+    3. import straightest at the beginning of the file and add scan() just after.
 
-`scan` takes a function as input, reads its source code and executes it
+It shows a clear report of what failed and where.
+It stops at first failure, report it to allow you to fix it. 
+At next run it resumes juste where it last failed, so you skip the part that was already ok.
+
+`scan` takes also a function as input, reads its source code and executes it
 statement by statement, stopping at the first error — then knows how to
 resume from where it stopped.
 
@@ -21,7 +27,34 @@ pip install -e .
 ```
 
 ## Quick start
+### Scan the current file: just insert import and scan() juste after the import
+```python
+import json
+from straightest.core import scan
 
+scan()
+
+config = {"host": "localhost", "port": 8080}
+assert config["port"] >= 1024
+assert config == {"host": "mistake", "port": 8080}
+```
+
+Output:
+
+```
+Scan of __main__ (D:\path_to_your_file.py): 3 statement(s) — STOPPED at D:\path_to_your_file.py:8
+D:\path_to_your_file.py:6 | OK     | config = {"host": "localhost", "port": 8080}
+D:\path_to_your_file.py:7 | OK     | assert config["port"] >= 1024
+D:\path_to_your_file.py:8 | ERROR (AssertionError()) | assert config == {"host": "mistake", "port": 8080}
+        failed '==' comparison:
+            Left :
+                config = {'host': 'localhost', 'port': 8080}
+            Right :
+                {'host': 'mistake', 'port': 8080} = {'host': 'mistake', 'port': 8080}
+Scan found an error, description is above. Exiting now.
+```
+
+### Scan a particular function: insert import and scan(my_func) where my_func is the name of the function
 ```python
 from straightest import scan
 
@@ -38,21 +71,25 @@ print(result)
 Output:
 
 ```
-Scan of compute_average: 3 statement(s) — STOPPED at line 4
-line  2- 2 | OK     | total = x * 2
-line  3- 3 | OK     | average = total / 3
-line  4- 4 | ERROR (AssertionError('the average must be 5')) | assert average == 5.0, "the average must be 5"
+Scan of compute_average (example.py): 3 statement(s) — STOPPED at line 6
+line  4- 4 | OK     | total = x * 2
+line  5- 5 | OK     | average = total / 3
+line  6- 6 | ERROR (AssertionError('the average must be 5')) | assert average == 5.0, "the average must be 5"
         failed '==' comparison:
             average = 4.666666666666667
             5.0 = 5.0
 ```
+
+Line numbers are **absolute** positions in the source file where the
+function is defined, so you can jump straight to them in your editor.
 
 The `ScanResult` is also usable programmatically:
 
 ```python
 result.ok              # False: at least one statement failed
 result.return_value    # return value if the function ran to completion
-result.stopped_at      # line of the failing statement
+result.stopped_at      # absolute line of the failing statement
+result.source_file     # file where the scanned function is defined
 result.resumed         # True if this scan resumed from a checkpoint
 result.lines[-1].error # the raised exception
 ```
@@ -74,6 +111,9 @@ the scan automatically resumes from where it stopped (see How it works).
 3. **Stop at the first error**: the failing statement and every variable
    accessible at that moment are saved to a temporary file (pickle) — the
    *checkpoint* — along with the hash of the source.
+   Each time you launch scan, straghtest with check the cach size. If it 
+   exceed 200Mo it cleans it to prevent accumulating large temporary files.
+   You can change that limit by changing MAX_CACH_SIZE in core.py.
 4. **Resuming**: on the next scan of the same function, the checkpoint is
    loaded and execution resumes directly at the failing statement, with the
    saved variables (the arguments of the new call are ignored while
@@ -89,6 +129,10 @@ the scan automatically resumes from where it stopped (see How it works).
 7. **Assertion details**: an `AssertionError` on a comparison with `==` is
    enriched with the value of each operand, evaluated in the namespace of
    the moment (chained comparisons `a == b == c` included).
+8. **Absolute line numbers**: reported lines (`start_line`, `end_line`,
+   `stopped_at`) are absolute positions in the source file (`source_file`),
+   decorators and multi-line signatures handled — jump straight to them in
+   your editor.
 
 ## Limitations
 
@@ -113,6 +157,9 @@ the scan automatically resumes from where it stopped (see How it works).
   `for`/`if`/`try` block is executed as a single step: the scan does not
   stop in the middle of a block.
 - **Async functions are not supported** (`TypeError`).
+- **Dynamically created functions.** A function defined via `exec` or in a
+  REPL reports `<string>` (or similar) as `source_file`: line numbers are
+  internally consistent but point to no editable file.
 - **`exec` under the hood.** `scan` executes the scanned function's code:
   do not use it on code you did not write.
 - **Manual purge.** Checkpoints live in a temporary folder, one file per

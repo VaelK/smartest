@@ -14,8 +14,7 @@ def broken(x):
 
 def test():
     assert sample(5) == 10
-    assert sample(5) == 6
+    assert {"zesd": 1, "test": 2} == {"zesd": 1, "test": 3}
 
-sample(5)
+
 result = scan(test)
-print(result)

@@ -91,11 +91,45 @@ def test_scan_s_arrete_a_la_premiere_erreur():
     # a = x + 1 (OK), puis b = a / 0 (erreur) : on ne va pas plus loin
     assert len(result.lines) == 2
     assert isinstance(result.lines[1].error, ZeroDivisionError)
-    assert result.stopped_at == 3
+    # Lignes ABSOLUES dans le fichier : b = a / 0 est 2 lignes sous le def
+    ligne_broken = broken.__code__.co_firstlineno
+    assert result.stopped_at == ligne_broken + 2
+    assert result.lines[0].start_line == ligne_broken + 1
+    assert result.lines[0].end_line == ligne_broken + 1
+    assert result.lines[1].source_file == broken.__code__.co_filename
+    assert result.source_file == broken.__code__.co_filename
     assert result.return_value is None
     # Un checkpoint a bien été écrit
     assert result.checkpoint_path is not None
     assert Path(result.checkpoint_path).exists()
+
+
+def test_ligne_signalee_correspond_au_fichier():
+    """Vérification forte : la ligne signalée contient bien ce code, dans le fichier."""
+    result = scan(broken, 1)
+    reported = result.lines[1].start_line
+    with open(result.source_file, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    assert lines[reported - 1].strip() == "b = a / 0"
+
+
+def test_lignes_absolues_avec_decorateur():
+    """Le snippet commence au 1er décorateur : le décalage doit être géré."""
+    def noop(f):
+        return f
+
+    @noop
+    def decorated(x):
+        a = x + 1
+        b = a / 0
+        return b
+
+    result = scan(decorated, 1)
+    assert not result.ok
+    reported = result.lines[1].start_line
+    with open(result.source_file, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    assert lines[reported - 1].strip() == "b = a / 0"
 
 
 def test_scan_lie_les_arguments_et_valeurs_par_defaut():
@@ -141,7 +175,9 @@ def test_reprise_reexecute_la_ligne_fautive_avec_les_variables_sauvegardees():
 def test_reprise_puis_redemarrage_complet_si_tout_passe():
     first = scan(guarded, 1)
     assert not first.ok
-    assert first.stopped_at == 3  # début du bloc if (ligne 3 à 4 = 1 instruction)
+    # Ligne ABSOLUE : début du bloc if (2 lignes physiques = 1 instruction),
+    # 2 lignes sous le def de guarded
+    assert first.stopped_at == guarded.__code__.co_firstlineno + 2
 
     os.environ[TEST_FLAG] = "go"  # la ligne fautive va maintenant passer
     second = scan(guarded, 1)
@@ -206,8 +242,9 @@ def test_assert_egalite_detaille_les_deux_cotes():
     assert isinstance(last.error, AssertionError)
     assert last.assertion is not None
     (comp,) = last.assertion
-    assert (comp.left_source, comp.left_value) == ("total", "6")
-    assert (comp.right_source, comp.right_value) == ("10", "10")
+    assert comp.operator == "=="
+    assert (comp.left_source, comp.left_value) == ("total", 6)
+    assert (comp.right_source, comp.right_value) == ("10", 10)
 
 
 def test_assert_detail_visible_dans_str():
@@ -223,7 +260,7 @@ def test_assert_avec_message_detaille_quand_meme():
     last = result.lines[-1]
     assert "total vaut 6" in repr(last.error)
     assert last.assertion is not None
-    assert last.assertion[0].left_value == "6"
+    assert last.assertion[0].left_value == 6
 
 
 def test_assert_chaine_donne_toutes_les_paires():
@@ -235,9 +272,12 @@ def test_assert_chaine_donne_toutes_les_paires():
     assert (last.assertion[1].left_source, last.assertion[1].right_source) == ("b", "10")
 
 
-def test_pas_de_detail_si_pas_de_comparaison_egalite():
-    result = scan(check_not_comparison, 3)  # assert avec > : pas de détail
-    assert result.lines[-1].assertion is None
+def test_detail_pour_les_operateurs_non_egalite():
+    # assert avec > : désormais détaillé, avec l'opérateur correspondant
+    result = scan(check_not_comparison, 3)  # total = 6, donc 6 > 10 échoue
+    last = result.lines[-1]
+    assert last.assertion is not None
+    assert last.assertion[0].operator == ">"
 
     result = scan(check_not_assert, 3)  # AssertionError levée à la main
     assert result.lines[-1].assertion is None
@@ -317,14 +357,20 @@ def test_purge_si_le_checkpoint_est_tout_de_suite_obsolete():
     from straightest.core import _checkpoint_path, _load_checkpoint
 
     func_v2 = _make_evolving("a = x + 2")
-    assert _checkpoint_path(func_v2) == Path(first.checkpoint_path)
+    assert _checkpoint_path(f"{func_v2.__module__}.{func_v2.__qualname__}") == Path(
+        first.checkpoint_path
+    )
     scan(func_v2, 1)  # échoue aussi, mais après purge de l'ancien fichier
 
     # Le fichier restant est bien le checkpoint de la v2 : il se charge avec
     # le hash de la v2 et contient a = 3 (a = x + 2 avec x = 1)
     source_v2 = textwrap.dedent(inspect.getsource(func_v2))
     hash_v2 = hashlib.sha256(source_v2.encode("utf-8")).hexdigest()
-    data = _load_checkpoint(_checkpoint_path(func_v2), func_v2.__qualname__, hash_v2)
+    data = _load_checkpoint(
+        _checkpoint_path(f"{func_v2.__module__}.{func_v2.__qualname__}"),
+        f"{func_v2.__module__}.{func_v2.__qualname__}",
+        hash_v2,
+    )
     assert data is not None
     assert data["namespace"]["a"] == 3
 
@@ -345,3 +391,91 @@ def test_scan_rejette_les_fonctions_async():
 
     with pytest.raises(TypeError):
         scan(af)
+
+
+# --- Mode fichier entier : scan() sans fonction -------------------------------
+
+FILE_FLAG = "STRAIGHTEST_FILE_FLAG"
+
+SCRIPT_FAIL = '''\
+import os
+from straightest.core import scan
+
+scan()
+
+a = 1
+b = a / 0
+AFTER = "executed"
+print("END_REACHED")
+'''
+
+SCRIPT_GUARD = '''\
+import os
+from straightest.core import scan
+
+scan()
+
+a = os.environ.get("STRAIGHTEST_FILE_FLAG") + "!"
+print("END_REACHED", a)
+'''
+
+
+def _run_script(tmp_path, script, extra_env=None):
+    """Write and run a script using scan(), as a real module (subprocess)."""
+    script_path = tmp_path / "script_under_scan.py"
+    script_path.write_text(script, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(core.__file__).resolve().parent.parent)
+    env["STRAIGHTEST_CHECKPOINT_DIR"] = str(tmp_path / "checkpoints")
+    env.pop(FILE_FLAG, None)
+    env.update(extra_env or {})
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, str(script_path)],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=60,
+    )
+    return proc
+
+
+def test_scan_sans_fonction_scanne_le_fichier_appelant(tmp_path):
+    proc = _run_script(tmp_path, SCRIPT_FAIL)
+    out = proc.stdout
+    # Le programme s'arrête avec le code d'erreur du scan
+    assert proc.returncode == 1
+    # Arrêt sur la division par zéro : ligne de `b = a / 0` (ligne 7 du script)
+    assert "STOPPED at" in out
+    assert "script_under_scan.py:7" in out
+    # Les imports au-dessus de l'appel sont sautés, mais utilisables :
+    # la ligne `a = 1` est bien scannée, les imports non
+    assert "a = 1" in out
+    assert "import os" not in out  # import sauté (déjà traité)
+    # L'appel scan() lui-même n'est pas réexécuté (pas de récursion) :
+    assert out.count("Scan of") == 1
+    # Rien après la ligne fautive n'a été exécuté
+    assert "END_REACHED" not in out
+
+
+def test_scan_fichier_entier_reprend_apres_correction(tmp_path, monkeypatch):
+    # 1er passage : flag absent -> TypeError sur `flag + "!"`, checkpoint
+    first = _run_script(tmp_path, SCRIPT_GUARD)
+    assert first.returncode == 1
+    assert "STOPPED at" in first.stdout
+    assert "END_REACHED" not in first.stdout
+
+    # 2e passage avec le flag : reprise à la ligne fautive, qui passe,
+    # puis redémarrage à froid complet -> le script va jusqu'au bout
+    second = _run_script(tmp_path, SCRIPT_GUARD, extra_env={FILE_FLAG: "go"})
+    assert second.returncode == 0
+    assert "resumed" in second.stdout
+    assert "END_REACHED go" in second.stdout
+
+
+def test_scan_sans_fonction_rejette_les_arguments():
+    with pytest.raises(TypeError):
+        scan(42)  # un entier n'est pas None ni une fonction
