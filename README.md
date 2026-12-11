@@ -1,4 +1,4 @@
-# smartest
+# straightest
 
 One-liner smart testing framework for python.
 
@@ -9,21 +9,21 @@ resume from where it stopped.
 ## Install
 
 ```bash
-pip install smartest
+pip install straightest
 ```
 
 Or from source:
 
 ```bash
 git clone <repository>
-cd smartest
+cd straightest
 pip install -e .
 ```
 
 ## Quick start
 
 ```python
-from smartest import scan
+from straightest import scan
 
 def compute_average(x):
     total = x * 2
@@ -118,10 +118,10 @@ the scan automatically resumes from where it stopped (see How it works).
 - **Manual purge.** Checkpoints live in a temporary folder, one file per
   function:
 
-  - Windows: `%TEMP%\smartest_scans\` (usually
-    `C:\Users\<you>\AppData\Local\Temp\smartest_scans\`)
-  - Linux / macOS: `$TMPDIR/smartest_scans/`, in practice
-    `/tmp/smartest_scans/`
+  - Windows: `%TEMP%\straightest_scans\` (usually
+    `C:\Users\<you>\AppData\Local\Temp\straightest_scans\`)
+  - Linux / macOS: `$TMPDIR/straightest_scans/`, in practice
+    `/tmp/straightest_scans/`
 
   This folder is never purged as a whole automatically: delete it to start
   from scratch (`rm -rf` / delete in your file explorer). It will be
