@@ -55,7 +55,7 @@ COMPARISON_SYMBOLS = {
 }
 
 
-def _pprint_block(source: str, value: Any, indent: int) -> List[str]:
+def _pprint_block(value: Any, indent: int) -> List[str]:
     """Pretty-print ``value`` prefixed by ``source = ``, indented.
 
     Multi-line pretty-prints (dicts, long lists...) have their continuation
@@ -64,8 +64,8 @@ def _pprint_block(source: str, value: Any, indent: int) -> List[str]:
     text = pprint.pformat(value, width=max(40, 76 - indent))
     body = text.splitlines()
     pad = " " * indent
-    cont = " " * (indent + len(source) + 3)
-    lines = [f"{pad}{source} = {body[0]}"]
+    cont = " " * (indent + 3)
+    lines = [f"{body[0]}"]
     lines.extend(cont + ln for ln in body[1:])
     return lines
 
@@ -135,9 +135,9 @@ class LineResult:
             for comp in self.assertion:
                 lines.append(f"        failed '{comp.operator}' comparison:")
                 lines.append("            Left :")
-                lines.extend(_pprint_block(comp.left_source, comp.left_value, 16))
+                lines.extend(_pprint_block(comp.left_value, 16))
                 lines.append("            Right :")
-                lines.extend(_pprint_block(comp.right_source, comp.right_value, 16))
+                lines.extend(_pprint_block(comp.right_value, 16))
         return "\n".join(lines)
 
 
