@@ -2,14 +2,13 @@
 
 Two-liner smart testing framework for python.
     1. Write simple assert to make your tests: No class, no need for one function par test.
-    2. put them in a function
-    3. scan it with straightest and check the errors
+    3. import straightest at the beginning of the file and add scan() just after.
 
-It shows a clear report of what failed and where. 
+It shows a clear report of what failed and where.
 It stops at first failure, report it to allow you to fix it. 
 At next run it resumes juste where it last failed, so you skip the part that was already ok.
 
-`scan` takes a function as input, reads its source code and executes it
+`scan` takes also a function as input, reads its source code and executes it
 statement by statement, stopping at the first error — then knows how to
 resume from where it stopped.
 
