@@ -28,7 +28,34 @@ pip install -e .
 ```
 
 ## Quick start
+### Scan the current file: just insert import and scan() juste after the import
+```python
+import json
+from straightest.core import scan
 
+scan()
+
+config = {"host": "localhost", "port": 8080}
+assert config["port"] >= 1024
+assert config == {"host": "mistake", "port": 8080}
+```
+
+Output:
+
+```
+Scan of __main__ (D:\path_to_your_file.py): 3 statement(s) — STOPPED at D:\path_to_your_file.py:8
+D:\path_to_your_file.py:6 | OK     | config = {"host": "localhost", "port": 8080}
+D:\path_to_your_file.py:7 | OK     | assert config["port"] >= 1024
+D:\path_to_your_file.py:8 | ERROR (AssertionError()) | assert config == {"host": "mistake", "port": 8080}
+        failed '==' comparison:
+            Left :
+                config = {'host': 'localhost', 'port': 8080}
+            Right :
+                {'host': 'mistake', 'port': 8080} = {'host': 'mistake', 'port': 8080}
+Scan found an error, description is above. Exiting now.
+```
+
+### Scan a particular function: insert import and scan(my_func) where my_func is the name of the function
 ```python
 from straightest import scan
 
@@ -85,6 +112,9 @@ the scan automatically resumes from where it stopped (see How it works).
 3. **Stop at the first error**: the failing statement and every variable
    accessible at that moment are saved to a temporary file (pickle) — the
    *checkpoint* — along with the hash of the source.
+   Each time you launch scan, straghtest with check the cach size. If it 
+   exceed 200Mo it cleans it to prevent accumulating large temporary files.
+   You can change that limit by changing MAX_CACH_SIZE in core.py.
 4. **Resuming**: on the next scan of the same function, the checkpoint is
    loaded and execution resumes directly at the failing statement, with the
    saved variables (the arguments of the new call are ignored while

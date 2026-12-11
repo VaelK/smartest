@@ -357,14 +357,20 @@ def test_purge_si_le_checkpoint_est_tout_de_suite_obsolete():
     from straightest.core import _checkpoint_path, _load_checkpoint
 
     func_v2 = _make_evolving("a = x + 2")
-    assert _checkpoint_path(func_v2) == Path(first.checkpoint_path)
+    assert _checkpoint_path(f"{func_v2.__module__}.{func_v2.__qualname__}") == Path(
+        first.checkpoint_path
+    )
     scan(func_v2, 1)  # échoue aussi, mais après purge de l'ancien fichier
 
     # Le fichier restant est bien le checkpoint de la v2 : il se charge avec
     # le hash de la v2 et contient a = 3 (a = x + 2 avec x = 1)
     source_v2 = textwrap.dedent(inspect.getsource(func_v2))
     hash_v2 = hashlib.sha256(source_v2.encode("utf-8")).hexdigest()
-    data = _load_checkpoint(_checkpoint_path(func_v2), func_v2.__qualname__, hash_v2)
+    data = _load_checkpoint(
+        _checkpoint_path(f"{func_v2.__module__}.{func_v2.__qualname__}"),
+        f"{func_v2.__module__}.{func_v2.__qualname__}",
+        hash_v2,
+    )
     assert data is not None
     assert data["namespace"]["a"] == 3
 
@@ -385,3 +391,91 @@ def test_scan_rejette_les_fonctions_async():
 
     with pytest.raises(TypeError):
         scan(af)
+
+
+# --- Mode fichier entier : scan() sans fonction -------------------------------
+
+FILE_FLAG = "STRAIGHTEST_FILE_FLAG"
+
+SCRIPT_FAIL = '''\
+import os
+from straightest.core import scan
+
+scan()
+
+a = 1
+b = a / 0
+AFTER = "executed"
+print("END_REACHED")
+'''
+
+SCRIPT_GUARD = '''\
+import os
+from straightest.core import scan
+
+scan()
+
+a = os.environ.get("STRAIGHTEST_FILE_FLAG") + "!"
+print("END_REACHED", a)
+'''
+
+
+def _run_script(tmp_path, script, extra_env=None):
+    """Write and run a script using scan(), as a real module (subprocess)."""
+    script_path = tmp_path / "script_under_scan.py"
+    script_path.write_text(script, encoding="utf-8")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = str(Path(core.__file__).resolve().parent.parent)
+    env["STRAIGHTEST_CHECKPOINT_DIR"] = str(tmp_path / "checkpoints")
+    env.pop(FILE_FLAG, None)
+    env.update(extra_env or {})
+    import subprocess
+    import sys
+
+    proc = subprocess.run(
+        [sys.executable, str(script_path)],
+        capture_output=True,
+        text=True,
+        cwd=tmp_path,
+        env=env,
+        timeout=60,
+    )
+    return proc
+
+
+def test_scan_sans_fonction_scanne_le_fichier_appelant(tmp_path):
+    proc = _run_script(tmp_path, SCRIPT_FAIL)
+    out = proc.stdout
+    # Le programme s'arrête avec le code d'erreur du scan
+    assert proc.returncode == 1
+    # Arrêt sur la division par zéro : ligne de `b = a / 0` (ligne 7 du script)
+    assert "STOPPED at" in out
+    assert "script_under_scan.py:7" in out
+    # Les imports au-dessus de l'appel sont sautés, mais utilisables :
+    # la ligne `a = 1` est bien scannée, les imports non
+    assert "a = 1" in out
+    assert "import os" not in out  # import sauté (déjà traité)
+    # L'appel scan() lui-même n'est pas réexécuté (pas de récursion) :
+    assert out.count("Scan of") == 1
+    # Rien après la ligne fautive n'a été exécuté
+    assert "END_REACHED" not in out
+
+
+def test_scan_fichier_entier_reprend_apres_correction(tmp_path, monkeypatch):
+    # 1er passage : flag absent -> TypeError sur `flag + "!"`, checkpoint
+    first = _run_script(tmp_path, SCRIPT_GUARD)
+    assert first.returncode == 1
+    assert "STOPPED at" in first.stdout
+    assert "END_REACHED" not in first.stdout
+
+    # 2e passage avec le flag : reprise à la ligne fautive, qui passe,
+    # puis redémarrage à froid complet -> le script va jusqu'au bout
+    second = _run_script(tmp_path, SCRIPT_GUARD, extra_env={FILE_FLAG: "go"})
+    assert second.returncode == 0
+    assert "resumed" in second.stdout
+    assert "END_REACHED go" in second.stdout
+
+
+def test_scan_sans_fonction_rejette_les_arguments():
+    with pytest.raises(TypeError):
+        scan(42)  # un entier n'est pas None ni une fonction

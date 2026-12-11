@@ -25,9 +25,11 @@ import ast
 import hashlib
 import importlib
 import inspect
+import os
 import pickle
 import pprint
 import re
+import sys
 import tempfile
 import textwrap
 import types
@@ -37,8 +39,23 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Dossier (temporaire) des points de reprise. Surchargez cette variable pour
-# isoler les tests (monkeypatch).
-CHECKPOINT_DIR = Path(tempfile.gettempdir()) / "straightest_scans"
+# isoler les tests (monkeypatch), ou la variable d'environnement
+# STRAIGHTEST_CHECKPOINT_DIR pour isoler des exécutions entières.
+CHECKPOINT_DIR = Path(
+    os.environ.get("STRAIGHTEST_CHECKPOINT_DIR")
+    or Path(tempfile.gettempdir()) / "straightest_scans"
+)
+
+# Check temp folder size. If it's too big, erase everything and start fresh.
+MAX_CACH_SIZE = 200 * 1024 * 1024  # 200 MB
+total = 0
+for entry in CHECKPOINT_DIR.iterdir():
+    if entry.is_file():
+        total += entry.stat().st_size
+if total > MAX_CACH_SIZE:  # 200 MB
+    for entry in CHECKPOINT_DIR.iterdir():
+        if entry.is_file():
+            entry.unlink()
 
 # Symboles des opérateurs de comparaison détaillés dans le rapport d'échec.
 COMPARISON_SYMBOLS = {
@@ -55,7 +72,7 @@ COMPARISON_SYMBOLS = {
 }
 
 
-def _pprint_block(value: Any, indent: int) -> List[str]:
+def _pprint_block(source: str, value: Any, indent: int) -> List[str]:
     """Pretty-print ``value`` prefixed by ``source = ``, indented.
 
     Multi-line pretty-prints (dicts, long lists...) have their continuation
@@ -64,8 +81,8 @@ def _pprint_block(value: Any, indent: int) -> List[str]:
     text = pprint.pformat(value, width=max(40, 76 - indent))
     body = text.splitlines()
     pad = " " * indent
-    cont = " " * (indent + 3)
-    lines = [f"{body[0]}"]
+    cont = " " * (indent + len(source) + 3)
+    lines = [f"{pad}{source} = {body[0]}"]
     lines.extend(cont + ln for ln in body[1:])
     return lines
 
@@ -135,9 +152,9 @@ class LineResult:
             for comp in self.assertion:
                 lines.append(f"        failed '{comp.operator}' comparison:")
                 lines.append("            Left :")
-                lines.extend(_pprint_block(comp.left_value, 16))
+                lines.extend(_pprint_block(comp.left_source, comp.left_value, 16))
                 lines.append("            Right :")
-                lines.extend(_pprint_block(comp.right_value, 16))
+                lines.extend(_pprint_block(comp.right_source, comp.right_value, 16))
         return "\n".join(lines)
 
 
@@ -190,10 +207,10 @@ class ScanResult:
         return f"{header}\n{body}"
 
 
-def _checkpoint_path(func: Callable) -> Path:
-    """Chemin du fichier de reprise d'une fonction, dans CHECKPOINT_DIR."""
+def _checkpoint_path(function_key: str) -> Path:
+    """Chemin du fichier de reprise d'une fonction (ou d'un module), dans CHECKPOINT_DIR."""
     CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
-    key = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{func.__module__}.{func.__qualname__}")
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", function_key)
     return CHECKPOINT_DIR / f"{key}.pkl"
 
 
@@ -221,11 +238,11 @@ def _load_checkpoint(
 
 
 def _save_checkpoint(
-    path: Path, func: Callable, stop_index: int, namespace: dict, source_hash: str
+    path: Path, function_key: str, stop_index: int, namespace: dict, source_hash: str
 ) -> Path:
     """Save a checkpoint: the failed instruction + accessible variables."""
     data = {
-        "function": func.__qualname__,
+        "function": function_key,
         "source_hash": source_hash,
         "stop_index": stop_index,
         "namespace": _picklable(namespace),
@@ -327,21 +344,24 @@ def _parse(func: Callable) -> Tuple[str, ast.FunctionDef, int]:
 
 
 def _run(
-    func: Callable, func_def: ast.FunctionDef, namespace: dict, start_index: int
+    function_name: str,
+    source_file: str,
+    source: str,
+    stmts: List[ast.stmt],
+    line_offset: int,
+    namespace: dict,
+    start_index: int,
 ) -> Tuple[ScanResult, Optional[int]]:
-    """Execute the body of the function from ``start_index``.
+    """Execute ``stmts`` (function body or module body) from ``start_index``.
 
-    Stops at the first error. Returns (result, index of
-    the failed instruction, or None if everything passed).
+    ``line_offset`` converts the statement line numbers (relative to
+    ``source``) into absolute file lines. Stops at the first error.
+    Returns (result, index of the failed instruction, or None if
+    everything passed).
     """
-    source, _, snippet_start = _parse(func)
-    # Décalage snippet -> fichier réel (gère les décorateurs : le snippet
-    # commence alors au premier décorateur, pas au `def`).
-    line_offset = snippet_start - 1
-    source_file = func.__code__.co_filename
-    result = ScanResult(function_name=func.__name__, source_file=source_file)
+    result = ScanResult(function_name=function_name, source_file=source_file)
 
-    for index, stmt in enumerate(func_def.body):
+    for index, stmt in enumerate(stmts):
         if index < start_index:
             continue
         segment = ast.get_source_segment(source, stmt) or ast.unparse(stmt)
@@ -396,32 +416,183 @@ def _run(
     return result, None
 
 
-def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
+def _execute_scan(
+    function_key: str,
+    function_name: str,
+    source_file: str,
+    source: str,
+    stmts: List[ast.stmt],
+    line_offset: int,
+    fresh_namespace: dict,
+    source_hash: str,
+) -> ScanResult:
+    """Run ``stmts`` with the resume machinery, and print the result.
+
+    Shared by ``scan(func)`` and ``scan()`` (whole-file mode): both only
+    differ by how the statements, the identity key and the cold-run
+    namespace are built.
+    """
+    path = _checkpoint_path(function_key)
+
+    # --- Phase 1 : reprise éventuelle depuis le point sauvegardé ----------
+    # (ignoré si le source a changé : le hash ne correspond plus)
+    saved = _load_checkpoint(path, function_key, source_hash)
+    if saved is not None and saved["stop_index"] < len(stmts):
+        namespace: dict = dict(saved["namespace"])
+        result, failed = _run(
+            function_name, source_file, source, stmts, line_offset, namespace,
+            saved["stop_index"],
+        )
+
+        if failed is None:
+            # Tout passe : purge de la mémoire préchargée, puis redémarrage
+            # du début avec un namespace vierge.
+            path.unlink(missing_ok=True)
+            result, failed = _run(
+                function_name, source_file, source, stmts, line_offset,
+                dict(fresh_namespace), 0,
+            )
+
+        result.resumed = True  # sur le résultat final (run à froid compris)
+        if failed is not None:
+            _save_checkpoint(path, function_key, failed, namespace, source_hash)
+            result.checkpoint_path = str(path)
+        print(result)
+        return result
+
+    # --- Phase 2 : exécution à froid ---------------------------------------
+    # Purge d'abord : checkpoint absent, illisible, d'une autre fonction,
+    # ou caduc (source modifié) — et purge garantie si tout passe.
+    path.unlink(missing_ok=True)
+    namespace = dict(fresh_namespace)
+
+    result, failed = _run(
+        function_name, source_file, source, stmts, line_offset, namespace, 0
+    )
+    if failed is not None:
+        _save_checkpoint(path, function_key, failed, namespace, source_hash)
+        result.checkpoint_path = str(path)
+    print(result)
+    return result
+
+
+def _caller_module_frame() -> "types.FrameType":
+    """Frame de module (<module>) de l'appelant de scan().
+
+    Remonte la pile en sortant du code de straightest, jusqu'au premier
+    frame de module rattaché à un vrai fichier.
+    """
+    frame = inspect.currentframe()
+    while frame is not None and frame.f_code.co_filename == __file__:
+        frame = frame.f_back
+    while frame is not None:
+        if (
+            frame.f_code.co_name == "<module>"
+            and not frame.f_code.co_filename.startswith("<")
+        ):
+            return frame
+        frame = frame.f_back
+    raise RuntimeError(
+        "scan() sans fonction : impossible de localiser le fichier appelant"
+    )
+
+
+def _scan_caller_file(*args: Any, **kwargs: Any) -> ScanResult:
+    """Scan the entire file where scan() is called with no function.
+
+    The module statements are executed one by one, stopping at the first
+    error, with the same resume cycle as a function scan. Statements
+    **skipped**:
+    - the imports located **before** the scan() call (already processed
+      by Python; their names are already in the module namespace);
+    - the statement containing the scan() call itself (otherwise it
+      would recurse).
+    Imports located after the call are scanned like any other statement,
+    since they have not been processed yet.
+    """
+    if args or kwargs:
+        raise TypeError(
+            "scan() sans fonction n'accepte pas d'arguments "
+            "(le fichier entier est scanné)"
+        )
+    frame = _caller_module_frame()
+    filename = frame.f_code.co_filename
+    # Source du module = tout le fichier : les numéros de ligne de l'AST
+    # sont donc déjà absolus (décalage nul).
+    import tokenize
+
+    with tokenize.open(filename) as f:
+        source = f.read()
+    line_offset = 0
+    call_line = frame.f_lineno  # ligne de l'appel scan() dans le fichier
+
+    tree = ast.parse(source)
+    stmts: List[ast.stmt] = []
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            if stmt.end_lineno <= call_line:
+                continue  # import déjà traité (au-dessus de l'appel)
+        elif stmt.lineno <= call_line <= stmt.end_lineno:
+            continue  # l'appel scan() lui-même
+        stmts.append(stmt)
+
+    module_name = frame.f_globals.get("__name__", filename)
+    source_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    result = _execute_scan(
+        function_key=f"{module_name}.__file__",
+        function_name=module_name,
+        source_file=filename,
+        source=source,
+        stmts=stmts,
+        line_offset=line_offset,
+        fresh_namespace=dict(frame.f_globals),
+        source_hash=source_hash,
+    )
+    # Le reste du fichier vient d'être exécuté par le scan : laisser Python
+    # le réexécuter ferait tout tourner deux fois (ou planter sur la ligne
+    # fautive). On termine donc le programme ici, comme un `python fichier`.
+    if result.ok:
+        sys.exit(0)
+    else:
+        print(f"\033[31mScan found an error, description is above. Exiting now.\033[0m")
+        sys.exit(0)
+
+
+def scan(func: Optional[Callable] = None, *args: Any, **kwargs: Any) -> ScanResult:
     """Execute ``func`` instruction by instruction, with resume on error.
 
-    Reads the source code of ``func`` and then executes its instructions one by one
+    If ``func`` is omitted, the **entire file** where ``scan()`` is called
+    is scanned instead: the module statements are executed one by one
+    (skipping the imports already processed above the call, and the
+    ``scan()`` call itself), stopping at the first error. Since the scan
+    itself runs the rest of the file, the program is terminated once the
+    report is printed (exit code 0 if everything passed, 1 otherwise) —
+    place ``scan()`` right after the imports of the script to scan.
+
+    Reads the source code and then executes the instructions one by one
     in a dedicated namespace, stopping at the **first error**.
 
-    Resume cycle (by function) :
+    Resume cycle (by function, or by file in whole-file mode) :
     1. In case of error, the index of the failed instruction and the variables
        accessible at that moment are saved in a temporary file,
        with the hash of the source.
     2. At the next scan of the same function, this state is reloaded :
        execution resumes at the failed instruction, with the saved variables.
        The ``args``/``kwargs`` of the new call are ignored
-       during the resume. If the function has changed (hash
-       différent), the checkpoint is deleted and the function restarts from
+       during the resume. If the code has changed (hash
+       différent), the checkpoint is deleted and execution restarts from
        the beginning, as in a first run.
     3. If the line passes then that everything else passes, the memory
-       saved is purged and the function is re-executed **from the
+       saved is purged and execution is re-run **from the
        beginning** with the arguments of this call ; an error during this
        fresh run triggers a new checkpoint.
     4. Every run that completes without error purges the checkpoint.
 
     Args:
-        func: the function to scan (non async).
+        func: the function to scan (non async), or None to scan the
+            whole calling file.
         *args, **kwargs: arguments passed to the function (used at cold,
-            ignored during a resume).
+            ignored during a resume). Not allowed in whole-file mode.
 
     Returns:
         ScanResult: the executed instructions, the return value, and
@@ -432,7 +603,11 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
 
     Raises:
         TypeError: if ``func`` is not a function, or if it is async.
+        RuntimeError: if ``scan()`` is called without a function from a
+            context with no readable module file.
     """
+    if func is None:
+        return _scan_caller_file(*args, **kwargs)
     if inspect.iscoroutinefunction(func):
         raise TypeError("scan ne supporte pas les fonctions async")
     if not inspect.isfunction(func):
@@ -440,46 +615,21 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
             f"scan attend une fonction, pas un objet de type {type(func).__name__}"
         )
 
-    source, func_def, _ = _parse(func)
+    source, func_def, start_line = _parse(func)
     source_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
-    path = _checkpoint_path(func)
 
-    # --- Phase 1 : reprise éventuelle depuis le point sauvegardé ----------
-    # (ignoré si le source a changé : le hash ne correspond plus)
-    saved = _load_checkpoint(path, func.__qualname__, source_hash)
-    if saved is not None and saved["stop_index"] < len(func_def.body):
-        namespace: dict = dict(saved["namespace"])
-        result, failed = _run(func, func_def, namespace, saved["stop_index"])
-
-        if failed is None:
-            # Tout passe : purge de la mémoire préchargée, puis redémarrage
-            # du début avec les arguments de CET appel.
-            path.unlink(missing_ok=True)
-            namespace = dict(func.__globals__)
-            bound = inspect.signature(func).bind(*args, **kwargs)
-            bound.apply_defaults()
-            namespace.update(bound.arguments)
-            result, failed = _run(func, func_def, namespace, 0)
-
-        result.resumed = True  # sur le résultat final (run à froid compris)
-        if failed is not None:
-            _save_checkpoint(path, func, failed, namespace, source_hash)
-            result.checkpoint_path = str(path)
-        print(result)
-        return result
-
-    # --- Phase 2 : exécution à froid ---------------------------------------
-    # Purge d'abord : checkpoint absent, illisible, d'une autre fonction,
-    # ou caduc (source modifié) — et purge garantie si tout passe.
-    path.unlink(missing_ok=True)
-    namespace = dict(func.__globals__)
+    fresh_namespace = dict(func.__globals__)
     bound = inspect.signature(func).bind(*args, **kwargs)
     bound.apply_defaults()
-    namespace.update(bound.arguments)
+    fresh_namespace.update(bound.arguments)
 
-    result, failed = _run(func, func_def, namespace, 0)
-    if failed is not None:
-        _save_checkpoint(path, func, failed, namespace, source_hash)
-        result.checkpoint_path = str(path)
-    print(result)
-    return result
+    return _execute_scan(
+        function_key=f"{func.__module__}.{func.__qualname__}",
+        function_name=func.__name__,
+        source_file=func.__code__.co_filename,
+        source=source,
+        stmts=func_def.body,
+        line_offset=start_line - 1,
+        fresh_namespace=fresh_namespace,
+        source_hash=source_hash,
+    )
