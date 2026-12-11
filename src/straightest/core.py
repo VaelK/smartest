@@ -87,7 +87,15 @@ class LineResult:
     def __str__(self) -> str:
         status = "OK    " if self.ok else f"ERROR ({self.error!r})"
         first_line = self.source.splitlines()[0].strip() if self.source else ""
-        lines = [f"line {self.start_line:>2}-{self.end_line:>2} | {status} | {first_line}"]
+        if self.source_file:
+            # Format « fichier:ligne » : la ligne est cliquable dans les
+            # consoles VS Code / Visual Studio (renvoi vers la ligne fautive).
+            location = f"{self.source_file}:{self.start_line}"
+            if self.end_line > self.start_line:
+                location += f" (lines {self.start_line}-{self.end_line})"
+        else:
+            location = f"line {self.start_line:>2}-{self.end_line:>2}"
+        lines = [f"{location} | {status} | {first_line}"]
         if self.assertion:
             lines.append("        failed '==' comparison:")
             for side in self.assertion:
@@ -131,7 +139,16 @@ class ScanResult:
         header += f" {len(self.lines)} statement(s)"
         if self.resumed:
             header += " [resumed]"
-        header += " — " + ("OK" if self.ok else f"STOPPED at line {self.stopped_at}")
+        if self.ok:
+            header += " — OK"
+        else:
+            # Emplacement cliquable (console VS Code / Visual Studio).
+            stop = (
+                f"{self.source_file}:{self.stopped_at}"
+                if self.source_file
+                else f"line {self.stopped_at}"
+            )
+            header += f" — STOPPED at {stop}"
         body = "\n".join(str(line) for line in self.lines)
         return f"{header}\n{body}"
 
@@ -373,7 +390,9 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
     Returns:
         ScanResult: the executed instructions, the return value, and
         the resume information (``resumed``, ``stopped_at``,
-        ``checkpoint_path``).
+        ``checkpoint_path``). The result is also printed to stdout
+        before being returned; failing lines are printed as
+        ``file.py:line`` so they are clickable in the VS Code terminal.
 
     Raises:
         TypeError: if ``func`` is not a function, or if it is async.
@@ -410,6 +429,7 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
         if failed is not None:
             _save_checkpoint(path, func, failed, namespace, source_hash)
             result.checkpoint_path = str(path)
+        print(result)
         return result
 
     # --- Phase 2 : exécution à froid ---------------------------------------
@@ -425,4 +445,5 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
     if failed is not None:
         _save_checkpoint(path, func, failed, namespace, source_hash)
         result.checkpoint_path = str(path)
+    print(result)
     return result
