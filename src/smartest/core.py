@@ -1,0 +1,398 @@
+# core.py
+
+"""Moteur de scan de smartest.
+
+The function `scan` takes a function as input, reads its source text and
+executes it instruction by instruction, stopping at the first error.
+
+Recovery cycle:
+- At the first error, the state (faulty instruction + accessible variables)
+  is saved in a temporary file (pickle);
+- On the next scan of the same function, this state is reloaded: execution
+  directly takes up the faulty instruction, with the variables
+  saved (the arguments of the new call are ignored during the
+  resumption);
+- If everything goes by after resumption, the saved memory is purged and the
+  function is rerun from the beginning with the arguments of the call;
+  an error during this cold transition creates a new recovery point;
+- any error-free passage purges the checkpoint; a checkpoint whose
+  The source hash no longer matches (modified code) is invalidated.
+"""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+import importlib
+import inspect
+import pickle
+import re
+import tempfile
+import textwrap
+import types
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+# Dossier (temporaire) des points de reprise. Surchargez cette variable pour
+# isoler les tests (monkeypatch).
+CHECKPOINT_DIR = Path(tempfile.gettempdir()) / "smartest_scans"
+
+
+@dataclass
+class AssertComparison:
+    """The two sides of a `==` comparison in a failed assert.
+
+    Attributes:
+        left_source: text of the left member.
+        left_value: repr of the evaluated value of the left member.
+        right_source: text of the right member.
+        right_value: repr of the evaluated value of the right member.
+    """
+
+    left_source: str
+    left_value: str
+    right_source: str
+    right_value: str
+
+
+@dataclass
+class LineResult:
+    """RResult of executing a statement in the scanned function.
+
+    Attributes:
+        start_line: first line of the instruction (relative to the beginning of the definition).
+        end_line: last line of the instruction.
+        source: source text of the instruction.
+        error: the exception raised, or None if the instruction succeeded.
+        assertion: for an AssertionError on a `==` comparison, the details
+            of the values on each side, otherwise None.
+    """
+
+    start_line: int
+    end_line: int
+    source: str
+    error: Optional[BaseException] = None
+    assertion: Optional[List[AssertComparison]] = None
+
+    @property
+    def ok(self) -> bool:
+        return self.error is None
+
+    def __str__(self) -> str:
+        status = "OK    " if self.ok else f"ERROR ({self.error!r})"
+        first_line = self.source.splitlines()[0].strip() if self.source else ""
+        lines = [f"line {self.start_line:>2}-{self.end_line:>2} | {status} | {first_line}"]
+        if self.assertion:
+            lines.append("        failed '==' comparison:")
+            for side in self.assertion:
+                lines.append(f"            {side.left_source} = {side.left_value}")
+                lines.append(f"            {side.right_source} = {side.right_value}")
+        return "\n".join(lines)
+
+
+@dataclass
+class ScanResult:
+    """Complete result of scanning a function.
+
+    Attributes:
+        function_name: Name of the scanned function.
+        lines: a LineResult per instruction executed during this scan,
+            in order (instructions skipped during a resume
+            do not appear).
+        return_value: value returned by the function, if it reached
+            a `return` without error.
+        resumed: True if this scan has resumed from a checkpoint.
+        stopped_at: line of the first instruction in error, otherwise None.
+        checkpoint_path: path of the checkpoint file if it has been written.
+    """
+
+    function_name: str
+    lines: List[LineResult] = field(default_factory=list)
+    return_value: Any = None
+    resumed: bool = False
+    stopped_at: Optional[int] = None
+    checkpoint_path: Optional[str] = None
+
+    @property
+    def ok(self) -> bool:
+        return all(line.ok for line in self.lines)
+
+    def __str__(self) -> str:
+        header = f"Scan of {self.function_name}: {len(self.lines)} statement(s)"
+        if self.resumed:
+            header += " [resumed]"
+        header += " — " + ("OK" if self.ok else f"STOPPED at line {self.stopped_at}")
+        body = "\n".join(str(line) for line in self.lines)
+        return f"{header}\n{body}"
+
+
+def _checkpoint_path(func: Callable) -> Path:
+    """Chemin du fichier de reprise d'une fonction, dans CHECKPOINT_DIR."""
+    CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
+    key = re.sub(r"[^A-Za-z0-9_.-]", "_", f"{func.__module__}.{func.__qualname__}")
+    return CHECKPOINT_DIR / f"{key}.pkl"
+
+
+def _load_checkpoint(
+    path: Path, qualname: str, source_hash: str
+) -> Optional[Dict[str, Any]]:
+    """Load a checkpoint, or None if it is absent/inaccessible/obsolete.
+
+    Obsolete = different function, or **modified source** (different hash) :
+    the code is no longer the same, resuming at a saved index would make
+    no sense.
+    """
+    if not path.exists():
+        return None
+    try:
+        with open(path, "rb") as f:
+            data = pickle.load(f)  # noqa: S301 — fichier écrit par scan lui-même
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("function") != qualname:
+        return None
+    if data.get("source_hash") != source_hash:
+        return None
+    return data
+
+
+def _save_checkpoint(
+    path: Path, func: Callable, stop_index: int, namespace: dict, source_hash: str
+) -> Path:
+    """Save a checkpoint: the failed instruction + accessible variables."""
+    data = {
+        "function": func.__qualname__,
+        "source_hash": source_hash,
+        "stop_index": stop_index,
+        "namespace": _picklable(namespace),
+        "saved_at": datetime.now().isoformat(timespec="seconds"),
+    }
+    with open(path, "wb") as f:
+        pickle.dump(data, f)
+    return path
+
+
+def _picklable(namespace: dict) -> dict:
+    """Prepare the namespace for saving.
+
+    - modules are stored by reference (name) and re-resolved at
+      loading: otherwise a scanned function that uses `os`, `json`...
+      would lose its imports at resume;
+    - non-picklable values are ignored.
+    """
+    out = {}
+    for key, value in namespace.items():
+        if key == "__builtins__":
+            continue
+        if isinstance(value, types.ModuleType):
+            out[key] = _ModuleRef(value.__name__)
+            continue
+        try:
+            pickle.dumps(value)
+        except Exception:
+            continue
+        out[key] = value
+    return out
+
+
+class _ModuleRef:
+    """Serializable reference to a module, resolved at unpickling."""
+
+    def __init__(self, name: str):
+        self.name = name
+
+    def __reduce__(self):
+        return (importlib.import_module, (self.name,))
+
+
+def _safe_eval_repr(node: ast.expr, namespace: dict) -> str:
+    """Evaluate an expression in the namespace and return its repr.
+
+    Returns an explicit message if the expression is not evaluable
+    (side effect, missing variable...).
+    """
+    try:
+        code = compile(ast.Expression(node), "<smartest scan>", "eval")
+        text = repr(eval(code, namespace))  # noqa: S307 — code de la fonction scannée
+    except Exception as exc:
+        return f"<not evaluable: {exc!r}>"
+    if len(text) > 70:  # valeurs très longues : on tronque
+        text = text[:67] + "..."
+    return text
+
+
+def _assertion_detail(stmt: ast.stmt, namespace: dict) -> Optional[List[AssertComparison]]:
+    """Detail the `==` comparisons of an `assert` for an AssertionError.
+
+    Compare each pair in the chain (`a == b == c` gives two pairs) and
+    re-evaluate each side in the namespace. Returns None if
+    the statement is not an assert with at least one `==`.
+    """
+    if not (isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.Compare)):
+        return None
+    compare = stmt.test
+    if not any(isinstance(op, ast.Eq) for op in compare.ops):
+        return None
+    sides = [compare.left, *compare.comparators]
+    details = [
+        AssertComparison(
+            left_source=ast.unparse(left),
+            left_value=_safe_eval_repr(left, namespace),
+            right_source=ast.unparse(right),
+            right_value=_safe_eval_repr(right, namespace),
+        )
+        for op, left, right in zip(compare.ops, sides, sides[1:])
+        if isinstance(op, ast.Eq)
+    ]
+    return details or None
+
+
+def _parse(func: Callable) -> Tuple[str, ast.FunctionDef]:
+    """Texte source de la fonction, désindanté et parsé."""
+    source = textwrap.dedent(inspect.getsource(func))
+    func_def = ast.parse(source).body[0]
+    if not isinstance(func_def, ast.FunctionDef):
+        raise TypeError("impossible de localiser la définition de la fonction")
+    return source, func_def
+
+
+def _run(
+    func: Callable, func_def: ast.FunctionDef, namespace: dict, start_index: int
+) -> Tuple[ScanResult, Optional[int]]:
+    """Execute the body of the function from ``start_index``.
+
+    Stops at the first error. Returns (result, index of
+    the failed instruction, or None if everything passed).
+    """
+    source, _ = _parse(func)
+    result = ScanResult(function_name=func.__name__)
+
+    for index, stmt in enumerate(func_def.body):
+        if index < start_index:
+            continue
+        segment = ast.get_source_segment(source, stmt) or ast.unparse(stmt)
+
+        # `return` est interdit en dehors d'une fonction en mode exec :
+        # on le convertit en affectation d'une variable _return.
+        if isinstance(stmt, ast.Return):
+            if stmt.value is None:  # `return` nu : rien à exécuter
+                result.lines.append(LineResult(stmt.lineno, stmt.end_lineno, segment))
+                continue
+            stmt = ast.fix_missing_locations(
+                ast.copy_location(
+                    ast.Assign(
+                        targets=[ast.Name(id="_return", ctx=ast.Store())],
+                        value=stmt.value,
+                    ),
+                    stmt,
+                )
+            )
+
+        error: Optional[BaseException] = None
+        assertion: Optional[List[AssertComparison]] = None
+        try:
+            code = compile(
+                ast.Module(body=[stmt], type_ignores=[]), "<smartest scan>", "exec"
+            )
+            exec(code, namespace)  # noqa: S102 — exécution du code de la fonction scannée
+        except BaseException as exc:
+            error = exc
+            if isinstance(exc, AssertionError):
+                assertion = _assertion_detail(stmt, namespace)
+
+        result.lines.append(
+            LineResult(stmt.lineno, stmt.end_lineno, segment, error, assertion)
+        )
+        if error is not None:  # première erreur : on s'arrête
+            result.stopped_at = stmt.lineno
+            return result, index
+
+    result.return_value = namespace.get("_return")
+    return result, None
+
+
+def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
+    """Execute ``func`` instruction by instruction, with resume on error.
+
+    Reads the source code of ``func`` and then executes its instructions one by one
+    in a dedicated namespace, stopping at the **first error**.
+
+    Resume cycle (by function) :
+    1. In case of error, the index of the failed instruction and the variables
+       accessible at that moment are saved in a temporary file,
+       with the hash of the source.
+    2. At the next scan of the same function, this state is reloaded :
+       execution resumes at the failed instruction, with the saved variables.
+       The ``args``/``kwargs`` of the new call are ignored
+       during the resume. If the function has changed (hash
+       différent), the checkpoint is deleted and the function restarts from
+       the beginning, as in a first run.
+    3. If the line passes then that everything else passes, the memory
+       saved is purged and the function is re-executed **from the
+       beginning** with the arguments of this call ; an error during this
+       fresh run triggers a new checkpoint.
+    4. Every run that completes without error purges the checkpoint.
+
+    Args:
+        func: the function to scan (non async).
+        *args, **kwargs: arguments passed to the function (used at cold,
+            ignored during a resume).
+
+    Returns:
+        ScanResult: the executed instructions, the return value, and
+        the resume information (``resumed``, ``stopped_at``,
+        ``checkpoint_path``).
+
+    Raises:
+        TypeError: if ``func`` is not a function, or if it is async.
+    """
+    if inspect.iscoroutinefunction(func):
+        raise TypeError("scan ne supporte pas les fonctions async")
+    if not inspect.isfunction(func):
+        raise TypeError(
+            f"scan attend une fonction, pas un objet de type {type(func).__name__}"
+        )
+
+    source, func_def = _parse(func)
+    source_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
+    path = _checkpoint_path(func)
+
+    # --- Phase 1 : reprise éventuelle depuis le point sauvegardé ----------
+    # (ignoré si le source a changé : le hash ne correspond plus)
+    saved = _load_checkpoint(path, func.__qualname__, source_hash)
+    if saved is not None and saved["stop_index"] < len(func_def.body):
+        namespace: dict = dict(saved["namespace"])
+        result, failed = _run(func, func_def, namespace, saved["stop_index"])
+
+        if failed is None:
+            # Tout passe : purge de la mémoire préchargée, puis redémarrage
+            # du début avec les arguments de CET appel.
+            path.unlink(missing_ok=True)
+            namespace = dict(func.__globals__)
+            bound = inspect.signature(func).bind(*args, **kwargs)
+            bound.apply_defaults()
+            namespace.update(bound.arguments)
+            result, failed = _run(func, func_def, namespace, 0)
+
+        result.resumed = True  # sur le résultat final (run à froid compris)
+        if failed is not None:
+            _save_checkpoint(path, func, failed, namespace, source_hash)
+            result.checkpoint_path = str(path)
+        return result
+
+    # --- Phase 2 : exécution à froid ---------------------------------------
+    # Purge d'abord : checkpoint absent, illisible, d'une autre fonction,
+    # ou caduc (source modifié) — et purge garantie si tout passe.
+    path.unlink(missing_ok=True)
+    namespace = dict(func.__globals__)
+    bound = inspect.signature(func).bind(*args, **kwargs)
+    bound.apply_defaults()
+    namespace.update(bound.arguments)
+
+    result, failed = _run(func, func_def, namespace, 0)
+    if failed is not None:
+        _save_checkpoint(path, func, failed, namespace, source_hash)
+        result.checkpoint_path = str(path)
+    return result
