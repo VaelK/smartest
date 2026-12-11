@@ -1,6 +1,6 @@
 # core.py
 
-"""Moteur de scan de smartest.
+"""Moteur de scan de straightest.
 
 The function `scan` takes a function as input, reads its source text and
 executes it instruction by instruction, stopping at the first error.
@@ -37,7 +37,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 # Dossier (temporaire) des points de reprise. Surchargez cette variable pour
 # isoler les tests (monkeypatch).
-CHECKPOINT_DIR = Path(tempfile.gettempdir()) / "smartest_scans"
+CHECKPOINT_DIR = Path(tempfile.gettempdir()) / "straightest_scans"
 
 
 @dataclass
@@ -214,7 +214,7 @@ def _safe_eval_repr(node: ast.expr, namespace: dict) -> str:
     (side effect, missing variable...).
     """
     try:
-        code = compile(ast.Expression(node), "<smartest scan>", "eval")
+        code = compile(ast.Expression(node), "<straightest scan>", "eval")
         text = repr(eval(code, namespace))  # noqa: S307 — code de la fonction scannée
     except Exception as exc:
         return f"<not evaluable: {exc!r}>"
@@ -294,7 +294,7 @@ def _run(
         assertion: Optional[List[AssertComparison]] = None
         try:
             code = compile(
-                ast.Module(body=[stmt], type_ignores=[]), "<smartest scan>", "exec"
+                ast.Module(body=[stmt], type_ignores=[]), "<straightest scan>", "exec"
             )
             exec(code, namespace)  # noqa: S102 — exécution du code de la fonction scannée
         except BaseException as exc:

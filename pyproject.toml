@@ -4,8 +4,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "smartest"
-# Version lue automatiquement depuis src/smartest/__init__.py (single source of truth)
+name = "straightest"
+# Version lue automatiquement depuis src/straightest/__init__.py (single source of truth)
 dynamic = ["version"]
 description = "One-liner smart testing framework for python"
 readme = "README.md"
@@ -31,8 +31,8 @@ classifiers = [
 
 [project.urls]
 # À compléter avec l'URL du dépôt (important pour PyPI et pour les liens "Project homepage") :
-Homepage = "https://github.com/VaelK/smartest"
-Issues = "https://github.com/VaelK/smartest/issues"
+Homepage = "https://github.com/VaelK/straightest"
+Issues = "https://github.com/VaelK/straightest/issues"
 
 # --- setuptools : où trouver le paquet et la version ------------------------
 
@@ -40,7 +40,7 @@ Issues = "https://github.com/VaelK/smartest/issues"
 where = ["src"]
 
 [tool.setuptools.dynamic]
-version = { attr = "smartest.__version__" }
+version = { attr = "straightest.__version__" }
 
 # --- pytest ------------------------------------------------------------------
 

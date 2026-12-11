@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-import smartest.core as core
-from smartest.core import scan
+import straightest.core as core
+from straightest.core import scan
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +55,7 @@ def grab(x):
     raise RuntimeError("toujours")
 
 
-TEST_FLAG = "SMARTEST_TEST_FLAG"
+TEST_FLAG = "straightest_TEST_FLAG"
 
 
 def guarded(x):
@@ -314,7 +314,7 @@ def test_purge_si_le_checkpoint_est_tout_de_suite_obsolete():
     import inspect
     import textwrap
 
-    from smartest.core import _checkpoint_path, _load_checkpoint
+    from straightest.core import _checkpoint_path, _load_checkpoint
 
     func_v2 = _make_evolving("a = x + 2")
     assert _checkpoint_path(func_v2) == Path(first.checkpoint_path)

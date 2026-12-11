@@ -1,4 +1,4 @@
-from smartest.core import scan
+from straightest.core import scan
 
 def sample(x):
     total = 0
