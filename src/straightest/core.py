@@ -395,4 +395,5 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
     if failed is not None:
         _save_checkpoint(path, func, failed, namespace, source_hash)
         result.checkpoint_path = str(path)
+    print(result)
     return result

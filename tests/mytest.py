@@ -16,6 +16,5 @@ def test():
     assert sample(5) == 10
     assert sample(5) == 6
 
-sample(5)
 result = scan(test)
 print(result)
