@@ -38,21 +38,25 @@ print(result)
 Output:
 
 ```
-Scan of compute_average: 3 statement(s) — STOPPED at line 4
-line  2- 2 | OK     | total = x * 2
-line  3- 3 | OK     | average = total / 3
-line  4- 4 | ERROR (AssertionError('the average must be 5')) | assert average == 5.0, "the average must be 5"
+Scan of compute_average (example.py): 3 statement(s) — STOPPED at line 6
+line  4- 4 | OK     | total = x * 2
+line  5- 5 | OK     | average = total / 3
+line  6- 6 | ERROR (AssertionError('the average must be 5')) | assert average == 5.0, "the average must be 5"
         failed '==' comparison:
             average = 4.666666666666667
             5.0 = 5.0
 ```
+
+Line numbers are **absolute** positions in the source file where the
+function is defined, so you can jump straight to them in your editor.
 
 The `ScanResult` is also usable programmatically:
 
 ```python
 result.ok              # False: at least one statement failed
 result.return_value    # return value if the function ran to completion
-result.stopped_at      # line of the failing statement
+result.stopped_at      # absolute line of the failing statement
+result.source_file     # file where the scanned function is defined
 result.resumed         # True if this scan resumed from a checkpoint
 result.lines[-1].error # the raised exception
 ```
@@ -89,6 +93,10 @@ the scan automatically resumes from where it stopped (see How it works).
 7. **Assertion details**: an `AssertionError` on a comparison with `==` is
    enriched with the value of each operand, evaluated in the namespace of
    the moment (chained comparisons `a == b == c` included).
+8. **Absolute line numbers**: reported lines (`start_line`, `end_line`,
+   `stopped_at`) are absolute positions in the source file (`source_file`),
+   decorators and multi-line signatures handled — jump straight to them in
+   your editor.
 
 ## Limitations
 
@@ -113,6 +121,9 @@ the scan automatically resumes from where it stopped (see How it works).
   `for`/`if`/`try` block is executed as a single step: the scan does not
   stop in the middle of a block.
 - **Async functions are not supported** (`TypeError`).
+- **Dynamically created functions.** A function defined via `exec` or in a
+  REPL reports `<string>` (or similar) as `source_file`: line numbers are
+  internally consistent but point to no editable file.
 - **`exec` under the hood.** `scan` executes the scanned function's code:
   do not use it on code you did not write.
 - **Manual purge.** Checkpoints live in a temporary folder, one file per

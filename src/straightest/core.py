@@ -59,15 +59,18 @@ class AssertComparison:
 
 @dataclass
 class LineResult:
-    """RResult of executing a statement in the scanned function.
+    """Result of executing a statement in the scanned function.
 
     Attributes:
-        start_line: first line of the instruction (relative to the beginning of the definition).
-        end_line: last line of the instruction.
-        source: source text of the instruction.
-        error: the exception raised, or None if the instruction succeeded.
+        start_line: first line of the statement, **absolute** in
+            ``source_file`` (decorators and multi-line signatures handled).
+        end_line: last line of the statement, in the same reference.
+        source: source text of the statement.
+        error: the exception raised, or None if the statement succeeded.
         assertion: for an AssertionError on a `==` comparison, the details
             of the values on each side, otherwise None.
+        source_file: file where the function is defined (``<string>`` or
+            similar for a dynamically created function).
     """
 
     start_line: int
@@ -75,6 +78,7 @@ class LineResult:
     source: str
     error: Optional[BaseException] = None
     assertion: Optional[List[AssertComparison]] = None
+    source_file: Optional[str] = None
 
     @property
     def ok(self) -> bool:
@@ -104,8 +108,10 @@ class ScanResult:
         return_value: value returned by the function, if it reached
             a `return` without error.
         resumed: True if this scan has resumed from a checkpoint.
-        stopped_at: line of the first instruction in error, otherwise None.
+        stopped_at: line of the first instruction in error (absolute in
+            ``source_file``), otherwise None.
         checkpoint_path: path of the checkpoint file if it has been written.
+        source_file: file where the scanned function is defined.
     """
 
     function_name: str
@@ -114,13 +120,15 @@ class ScanResult:
     resumed: bool = False
     stopped_at: Optional[int] = None
     checkpoint_path: Optional[str] = None
+    source_file: Optional[str] = None
 
     @property
     def ok(self) -> bool:
         return all(line.ok for line in self.lines)
 
     def __str__(self) -> str:
-        header = f"Scan of {self.function_name}: {len(self.lines)} statement(s)"
+        header = f"Scan of {self.function_name} ({self.source_file}):"
+        header += f" {len(self.lines)} statement(s)"
         if self.resumed:
             header += " [resumed]"
         header += " — " + ("OK" if self.ok else f"STOPPED at line {self.stopped_at}")
@@ -249,13 +257,20 @@ def _assertion_detail(stmt: ast.stmt, namespace: dict) -> Optional[List[AssertCo
     return details or None
 
 
-def _parse(func: Callable) -> Tuple[str, ast.FunctionDef]:
-    """Texte source de la fonction, désindanté et parsé."""
-    source = textwrap.dedent(inspect.getsource(func))
+def _parse(func: Callable) -> Tuple[str, ast.FunctionDef, int]:
+    """Source text of the function, dedented and parsed.
+
+    Returns (source, FunctionDef, start_line) where start_line is the
+    1-based line of the first source line (decorators included) in the
+    file where the function is defined. Absolute statement lines are then
+    ``start_line + (stmt.lineno - 1)``.
+    """
+    source, start_line = inspect.getsourcelines(func)
+    source = textwrap.dedent("".join(source))
     func_def = ast.parse(source).body[0]
     if not isinstance(func_def, ast.FunctionDef):
         raise TypeError("impossible de localiser la définition de la fonction")
-    return source, func_def
+    return source, func_def, start_line
 
 
 def _run(
@@ -266,19 +281,27 @@ def _run(
     Stops at the first error. Returns (result, index of
     the failed instruction, or None if everything passed).
     """
-    source, _ = _parse(func)
-    result = ScanResult(function_name=func.__name__)
+    source, _, snippet_start = _parse(func)
+    # Décalage snippet -> fichier réel (gère les décorateurs : le snippet
+    # commence alors au premier décorateur, pas au `def`).
+    line_offset = snippet_start - 1
+    source_file = func.__code__.co_filename
+    result = ScanResult(function_name=func.__name__, source_file=source_file)
 
     for index, stmt in enumerate(func_def.body):
         if index < start_index:
             continue
         segment = ast.get_source_segment(source, stmt) or ast.unparse(stmt)
+        first_line = stmt.lineno + line_offset
+        last_line = stmt.end_lineno + line_offset
 
         # `return` est interdit en dehors d'une fonction en mode exec :
         # on le convertit en affectation d'une variable _return.
         if isinstance(stmt, ast.Return):
             if stmt.value is None:  # `return` nu : rien à exécuter
-                result.lines.append(LineResult(stmt.lineno, stmt.end_lineno, segment))
+                result.lines.append(
+                    LineResult(first_line, last_line, segment, source_file=source_file)
+                )
                 continue
             stmt = ast.fix_missing_locations(
                 ast.copy_location(
@@ -303,10 +326,17 @@ def _run(
                 assertion = _assertion_detail(stmt, namespace)
 
         result.lines.append(
-            LineResult(stmt.lineno, stmt.end_lineno, segment, error, assertion)
+            LineResult(
+                first_line,
+                last_line,
+                segment,
+                error,
+                assertion,
+                source_file,
+            )
         )
         if error is not None:  # première erreur : on s'arrête
-            result.stopped_at = stmt.lineno
+            result.stopped_at = first_line
             return result, index
 
     result.return_value = namespace.get("_return")
@@ -355,7 +385,7 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
             f"scan attend une fonction, pas un objet de type {type(func).__name__}"
         )
 
-    source, func_def = _parse(func)
+    source, func_def, _ = _parse(func)
     source_hash = hashlib.sha256(source.encode("utf-8")).hexdigest()
     path = _checkpoint_path(func)
 
@@ -395,5 +425,4 @@ def scan(func: Callable, *args: Any, **kwargs: Any) -> ScanResult:
     if failed is not None:
         _save_checkpoint(path, func, failed, namespace, source_hash)
         result.checkpoint_path = str(path)
-    print(result)
     return result

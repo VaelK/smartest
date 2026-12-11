@@ -91,11 +91,45 @@ def test_scan_s_arrete_a_la_premiere_erreur():
     # a = x + 1 (OK), puis b = a / 0 (erreur) : on ne va pas plus loin
     assert len(result.lines) == 2
     assert isinstance(result.lines[1].error, ZeroDivisionError)
-    assert result.stopped_at == 3
+    # Lignes ABSOLUES dans le fichier : b = a / 0 est 2 lignes sous le def
+    ligne_broken = broken.__code__.co_firstlineno
+    assert result.stopped_at == ligne_broken + 2
+    assert result.lines[0].start_line == ligne_broken + 1
+    assert result.lines[0].end_line == ligne_broken + 1
+    assert result.lines[1].source_file == broken.__code__.co_filename
+    assert result.source_file == broken.__code__.co_filename
     assert result.return_value is None
     # Un checkpoint a bien été écrit
     assert result.checkpoint_path is not None
     assert Path(result.checkpoint_path).exists()
+
+
+def test_ligne_signalee_correspond_au_fichier():
+    """Vérification forte : la ligne signalée contient bien ce code, dans le fichier."""
+    result = scan(broken, 1)
+    reported = result.lines[1].start_line
+    with open(result.source_file, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    assert lines[reported - 1].strip() == "b = a / 0"
+
+
+def test_lignes_absolues_avec_decorateur():
+    """Le snippet commence au 1er décorateur : le décalage doit être géré."""
+    def noop(f):
+        return f
+
+    @noop
+    def decorated(x):
+        a = x + 1
+        b = a / 0
+        return b
+
+    result = scan(decorated, 1)
+    assert not result.ok
+    reported = result.lines[1].start_line
+    with open(result.source_file, encoding="utf-8") as f:
+        lines = f.read().splitlines()
+    assert lines[reported - 1].strip() == "b = a / 0"
 
 
 def test_scan_lie_les_arguments_et_valeurs_par_defaut():
@@ -141,7 +175,9 @@ def test_reprise_reexecute_la_ligne_fautive_avec_les_variables_sauvegardees():
 def test_reprise_puis_redemarrage_complet_si_tout_passe():
     first = scan(guarded, 1)
     assert not first.ok
-    assert first.stopped_at == 3  # début du bloc if (ligne 3 à 4 = 1 instruction)
+    # Ligne ABSOLUE : début du bloc if (2 lignes physiques = 1 instruction),
+    # 2 lignes sous le def de guarded
+    assert first.stopped_at == guarded.__code__.co_firstlineno + 2
 
     os.environ[TEST_FLAG] = "go"  # la ligne fautive va maintenant passer
     second = scan(guarded, 1)
