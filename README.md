@@ -170,6 +170,8 @@ the scan automatically resumes from where it stopped (see How it works).
   - Linux / macOS: `$TMPDIR/straightest_scans/`, in practice
     `/tmp/straightest_scans/`
 
-  This folder is never purged as a whole automatically: delete it to start
+  Each time you launch scan, straghtest with check the cach size. If it 
+  exceed 200Mo it cleans it to prevent accumulating large temporary files.
+  This folder can be purged manually: delete it to start
   from scratch (`rm -rf` / delete in your file explorer). It will be
   recreated at the next failing scan.
