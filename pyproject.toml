@@ -1,0 +1,49 @@
+# pyproject.toml
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "smartest"
+# Version lue automatiquement depuis src/smartest/__init__.py (single source of truth)
+dynamic = ["version"]
+description = "One-liner smart testing framework for python"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Yvan Denis", email = "yvandenis@hotmail.fr" },
+]
+requires-python = ">=3.8"
+keywords = ["testing", "test framework", "smart testing"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Testing",
+]
+
+[project.urls]
+# À compléter avec l'URL du dépôt (important pour PyPI et pour les liens "Project homepage") :
+Homepage = "https://github.com/VaelK/smartest"
+Issues = "https://github.com/VaelK/smartest/issues"
+
+# --- setuptools : où trouver le paquet et la version ------------------------
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+version = { attr = "smartest.__version__" }
+
+# --- pytest ------------------------------------------------------------------
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
