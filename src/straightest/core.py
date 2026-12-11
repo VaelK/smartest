@@ -26,6 +26,7 @@ import hashlib
 import importlib
 import inspect
 import pickle
+import pprint
 import re
 import tempfile
 import textwrap
@@ -39,22 +40,56 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 # isoler les tests (monkeypatch).
 CHECKPOINT_DIR = Path(tempfile.gettempdir()) / "straightest_scans"
 
+# Symboles des opérateurs de comparaison détaillés dans le rapport d'échec.
+COMPARISON_SYMBOLS = {
+    ast.Eq: "==",
+    ast.NotEq: "!=",
+    ast.Lt: "<",
+    ast.LtE: "<=",
+    ast.Gt: ">",
+    ast.GtE: ">=",
+    ast.Is: "is",
+    ast.IsNot: "is not",
+    ast.In: "in",
+    ast.NotIn: "not in",
+}
+
+
+def _pprint_block(source: str, value: Any, indent: int) -> List[str]:
+    """Pretty-print ``value`` prefixed by ``source = ``, indented.
+
+    Multi-line pretty-prints (dicts, long lists...) have their continuation
+    lines aligned under the value.
+    """
+    text = pprint.pformat(value, width=max(40, 76 - indent))
+    body = text.splitlines()
+    pad = " " * indent
+    cont = " " * (indent + len(source) + 3)
+    lines = [f"{pad}{source} = {body[0]}"]
+    lines.extend(cont + ln for ln in body[1:])
+    return lines
+
 
 @dataclass
 class AssertComparison:
-    """The two sides of a `==` comparison in a failed assert.
+    """One pair of a failed comparison in an assert (e.g. `a == b == c`).
 
     Attributes:
+        operator: symbol of the comparison operator (`==`, `!=`, `<`,
+            `<=`, `>`, `>=`, `is`, `is not`, `in`, `not in`).
         left_source: text of the left member.
-        left_value: repr of the evaluated value of the left member.
+        left_value: the evaluated value of the left member (pretty-printed
+            in the report; kept as the real object so `pprint` can lay it
+            out). A descriptive string if the side is not evaluable.
         right_source: text of the right member.
-        right_value: repr of the evaluated value of the right member.
+        right_value: the evaluated value of the right member.
     """
 
+    operator: str
     left_source: str
-    left_value: str
+    left_value: Any
     right_source: str
-    right_value: str
+    right_value: Any
 
 
 @dataclass
@@ -67,7 +102,7 @@ class LineResult:
         end_line: last line of the statement, in the same reference.
         source: source text of the statement.
         error: the exception raised, or None if the statement succeeded.
-        assertion: for an AssertionError on a `==` comparison, the details
+        assertion: for an AssertionError on a comparison, the details
             of the values on each side, otherwise None.
         source_file: file where the function is defined (``<string>`` or
             similar for a dynamically created function).
@@ -97,10 +132,12 @@ class LineResult:
             location = f"line {self.start_line:>2}-{self.end_line:>2}"
         lines = [f"{location} | {status} | {first_line}"]
         if self.assertion:
-            lines.append("        failed '==' comparison:")
-            for side in self.assertion:
-                lines.append(f"            {side.left_source} = {side.left_value}")
-                lines.append(f"            {side.right_source} = {side.right_value}")
+            for comp in self.assertion:
+                lines.append(f"        failed '{comp.operator}' comparison:")
+                lines.append("            Left :")
+                lines.extend(_pprint_block(comp.left_source, comp.left_value, 16))
+                lines.append("            Right :")
+                lines.extend(_pprint_block(comp.right_source, comp.right_value, 16))
         return "\n".join(lines)
 
 
@@ -232,44 +269,43 @@ class _ModuleRef:
         return (importlib.import_module, (self.name,))
 
 
-def _safe_eval_repr(node: ast.expr, namespace: dict) -> str:
-    """Evaluate an expression in the namespace and return its repr.
+def _safe_eval(node: ast.expr, namespace: dict) -> Any:
+    """Evaluate an expression in the namespace and return the value.
 
-    Returns an explicit message if the expression is not evaluable
+    Returns an explicit message string if the expression is not evaluable
     (side effect, missing variable...).
     """
     try:
         code = compile(ast.Expression(node), "<straightest scan>", "eval")
-        text = repr(eval(code, namespace))  # noqa: S307 — code de la fonction scannée
+        return eval(code, namespace)  # noqa: S307 — code de la fonction scannée
     except Exception as exc:
         return f"<not evaluable: {exc!r}>"
-    if len(text) > 70:  # valeurs très longues : on tronque
-        text = text[:67] + "..."
-    return text
 
 
 def _assertion_detail(stmt: ast.stmt, namespace: dict) -> Optional[List[AssertComparison]]:
-    """Detail the `==` comparisons of an `assert` for an AssertionError.
+    """Detail the comparisons of a failed assert for an AssertionError.
 
     Compare each pair in the chain (`a == b == c` gives two pairs) and
-    re-evaluate each side in the namespace. Returns None if
-    the statement is not an assert with at least one `==`.
+    re-evaluate each side in the namespace. Handles every comparison
+    operator (`==`, `!=`, `<`, `<=`, `>`, `>=`, `is`, `in`...). Returns
+    None if the statement is not an assert with at least one comparison.
     """
     if not (isinstance(stmt, ast.Assert) and isinstance(stmt.test, ast.Compare)):
         return None
     compare = stmt.test
-    if not any(isinstance(op, ast.Eq) for op in compare.ops):
+    if not any(type(op) in COMPARISON_SYMBOLS for op in compare.ops):
         return None
     sides = [compare.left, *compare.comparators]
     details = [
         AssertComparison(
+            operator=COMPARISON_SYMBOLS[type(op)],
             left_source=ast.unparse(left),
-            left_value=_safe_eval_repr(left, namespace),
+            left_value=_safe_eval(left, namespace),
             right_source=ast.unparse(right),
-            right_value=_safe_eval_repr(right, namespace),
+            right_value=_safe_eval(right, namespace),
         )
         for op, left, right in zip(compare.ops, sides, sides[1:])
-        if isinstance(op, ast.Eq)
+        if type(op) in COMPARISON_SYMBOLS
     ]
     return details or None
 

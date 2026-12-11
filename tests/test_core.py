@@ -242,8 +242,9 @@ def test_assert_egalite_detaille_les_deux_cotes():
     assert isinstance(last.error, AssertionError)
     assert last.assertion is not None
     (comp,) = last.assertion
-    assert (comp.left_source, comp.left_value) == ("total", "6")
-    assert (comp.right_source, comp.right_value) == ("10", "10")
+    assert comp.operator == "=="
+    assert (comp.left_source, comp.left_value) == ("total", 6)
+    assert (comp.right_source, comp.right_value) == ("10", 10)
 
 
 def test_assert_detail_visible_dans_str():
@@ -259,7 +260,7 @@ def test_assert_avec_message_detaille_quand_meme():
     last = result.lines[-1]
     assert "total vaut 6" in repr(last.error)
     assert last.assertion is not None
-    assert last.assertion[0].left_value == "6"
+    assert last.assertion[0].left_value == 6
 
 
 def test_assert_chaine_donne_toutes_les_paires():
@@ -271,9 +272,12 @@ def test_assert_chaine_donne_toutes_les_paires():
     assert (last.assertion[1].left_source, last.assertion[1].right_source) == ("b", "10")
 
 
-def test_pas_de_detail_si_pas_de_comparaison_egalite():
-    result = scan(check_not_comparison, 3)  # assert avec > : pas de détail
-    assert result.lines[-1].assertion is None
+def test_detail_pour_les_operateurs_non_egalite():
+    # assert avec > : désormais détaillé, avec l'opérateur correspondant
+    result = scan(check_not_comparison, 3)  # total = 6, donc 6 > 10 échoue
+    last = result.lines[-1]
+    assert last.assertion is not None
+    assert last.assertion[0].operator == ">"
 
     result = scan(check_not_assert, 3)  # AssertionError levée à la main
     assert result.lines[-1].assertion is None
